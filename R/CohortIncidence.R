@@ -199,36 +199,31 @@ executeAnalysis <- function(connectionDetails = NULL,
   rlang::inform("Executing Incidence Analysis on database")
   DatabaseConnector::executeSql(conn, analysisSql);
 
-  if (resultType == "andromeda") {
-    rlang::inform("Downloading Incidence Analysis results to Andromeda")
-  } else {
-    rlang::inform("Downloading Incidence Analysis results")
-  }
   results <- .downloadResults(
     connection = conn,
     targetDialect = targetDialect,
     resultType = resultType
   )
-  resultReturnSucceeded <- FALSE
-  if (resultType == "andromeda") {
-    on.exit({
-      if (!resultReturnSucceeded) {
-        Andromeda::close(results)
-      }
-    }, add = TRUE)
-  }
   
   rlang::inform("Drop tables created from temporary DDL")
   DatabaseConnector::executeSql(conn, cleanupSql);
   cleanupNeeded <- FALSE
-  resultReturnSucceeded <- TRUE
 
   return(invisible(results))
 
 }
 
 .downloadResults <- function(connection, targetDialect, resultType) {
-  resultTableNames <- c(
+  switch(
+    resultType,
+    "data.frame" = .downloadResultsDataFrame(connection, targetDialect),
+    "andromeda" = .downloadResultsAndromeda(connection, targetDialect),
+    stop(sprintf("Unsupported result type: %s", resultType))
+  )
+}
+
+.getResultTableNames <- function() {
+  c(
     "incidence_summary",
     "target_def",
     "outcome_def",
@@ -236,45 +231,52 @@ executeAnalysis <- function(connectionDetails = NULL,
     "age_group_def",
     "subgroup_def"
   )
+}
 
-  if (resultType == "andromeda") {
-    results <- Andromeda::andromeda()
-    resultDownloadSucceeded <- FALSE
-    on.exit({
-      if (!resultDownloadSucceeded) {
-        Andromeda::close(results)
-      }
-    }, add = TRUE)
-  } else {
-    results <- list()
-  }
+.getResultTableSql <- function(tableName, targetDialect) {
+  SqlRender::translate(
+    sprintf("select * from #%s", tableName),
+    targetDialect = targetDialect
+  )
+}
+
+.downloadResultsDataFrame <- function(connection, targetDialect) {
+  rlang::inform("Downloading Incidence Analysis results to data frames")
+  results <- list()
 
   # We don't specify ref_id because each temp table contains only this session's results.
-  for (tableName in resultTableNames) {
-    if (resultType == "andromeda") {
-      rlang::inform(sprintf("Downloading result table '%s' to Andromeda", tableName))
-    } else {
-      rlang::inform(sprintf("Downloading result table '%s'", tableName))
-    }
-    resultSql <- SqlRender::translate(
-      sprintf("select * from #%s", tableName),
-      targetDialect = targetDialect
+  for (tableName in .getResultTableNames()) {
+    rlang::inform(sprintf("Downloading result table '%s' to a data frame", tableName))
+    results[[tableName]] <- DatabaseConnector::querySql(
+      connection,
+      .getResultTableSql(tableName, targetDialect)
     )
-    if (resultType == "andromeda") {
-      DatabaseConnector::querySqlToAndromeda(
-        connection = connection,
-        sql = resultSql,
-        andromeda = results,
-        andromedaTableName = tableName
-      )
-    } else {
-      results[[tableName]] <- DatabaseConnector::querySql(connection, resultSql)
+  }
+
+  return(results)
+}
+
+.downloadResultsAndromeda <- function(connection, targetDialect) {
+  rlang::inform("Downloading Incidence Analysis results to Andromeda")
+  results <- Andromeda::andromeda()
+  resultDownloadSucceeded <- FALSE
+  on.exit({
+    if (!resultDownloadSucceeded) {
+      Andromeda::close(results)
     }
+  }, add = TRUE)
+
+  # We don't specify ref_id because each temp table contains only this session's results.
+  for (tableName in .getResultTableNames()) {
+    rlang::inform(sprintf("Downloading result table '%s' to Andromeda", tableName))
+    DatabaseConnector::querySqlToAndromeda(
+      connection = connection,
+      sql = .getResultTableSql(tableName, targetDialect),
+      andromeda = results,
+      andromedaTableName = tableName
+    )
   }
 
-  if (resultType == "andromeda") {
-    resultDownloadSucceeded <- TRUE
-  }
-
+  resultDownloadSucceeded <- TRUE
   return(results)
 }
